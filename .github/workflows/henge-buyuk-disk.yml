@@ -1,0 +1,97 @@
+name: Henge buyuk disk
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+env:
+  HENGE_COMMIT: "3956a9fe0a641a77e75b10cb21a0ec8faac1fb69"
+  PATCH_BASE: "7b557301195f130f900b1b4cd105c9ecf0fbc109"
+  PATCH_HEAD: "323fdc3523748f14f5cb408451b69d42a55971b1"
+  HUSK_COMMIT: "afe83d45b31194c4cc9f7b3db7ec2c757db8346e"
+  HUSK: ${{ github.workspace }}/Husk
+  IOS_DEPS: ${{ github.workspace }}/Husk/build/ios-arm64/sysroot
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 120
+    steps:
+      - name: Kaynaklari indir (sabit commit'ler)
+        run: |
+          set -euxo pipefail
+          git init -q Henge
+          git -C Henge remote add origin https://github.com/Leviidev/Henge.git
+          git -C Henge fetch -q --depth 1 origin "$HENGE_COMMIT"
+          git -C Henge checkout -q --detach FETCH_HEAD
+          git -C Henge fetch -q --depth 1 origin "$PATCH_BASE"
+          git -C Henge fetch -q --depth 1 origin "$PATCH_HEAD"
+          git init -q Husk
+          git -C Husk remote add origin https://github.com/Leviidev/Husk.git
+          git -C Husk fetch -q --depth 1 origin "$HUSK_COMMIT"
+          git -C Husk checkout -q --detach FETCH_HEAD
+
+      - name: Disk buyutme yamasini uygula
+        working-directory: Henge
+        run: |
+          set -euxo pipefail
+          git diff "$PATCH_BASE" "$PATCH_HEAD" -- ios tests > "$RUNNER_TEMP/disk.patch"
+          git apply -3 "$RUNNER_TEMP/disk.patch"
+          grep -v 'InstantResume.discard(for: mac)' ios/Henge/Machines.swift > "$RUNNER_TEMP/Machines.swift"
+          cp "$RUNNER_TEMP/Machines.swift" ios/Henge/Machines.swift
+          ! grep -rn 'InstantResume' ios/Henge
+          git add -A
+          git diff --cached --stat
+
+      - name: Derleme araclari
+        run: |
+          set -euxo pipefail
+          brew install xcodegen meson ninja pkg-config
+          rustup target add aarch64-apple-ios
+
+      - name: Disk buyutme testleri
+        working-directory: Henge
+        run: |
+          set -euxo pipefail
+          xcrun --sdk macosx swiftc ios/Henge/DiskGrowth.swift tests/test_disk_growth.swift -o "$RUNNER_TEMP/test_disk_growth"
+          "$RUNNER_TEMP/test_disk_growth"
+
+      - name: Husk kutuphaneleri
+        working-directory: Husk
+        run: |
+          set -euxo pipefail
+          bash scripts/fetch_sources.sh
+          bash scripts/build_ios.sh libffi glib libslirp || { tail -n 60 build/logs/*.log; exit 1; }
+          bash scripts/build_rppairing_ios.sh
+
+      - name: Henge motoru
+        working-directory: Henge
+        run: |
+          set -euxo pipefail
+          zsh ios/scripts/fetch_deps.sh
+          zsh tools/build_ios_restore.sh
+          make ios-lib
+
+      - name: Henge.ipa
+        working-directory: Henge
+        run: |
+          set -euxo pipefail
+          mkdir -p "$HOME/Desktop"
+          zsh ios/scripts/package_ipa.sh
+          cp "$HOME/Desktop/Henge.ipa" "$GITHUB_WORKSPACE/Henge.ipa"
+          shasum -a 256 "$GITHUB_WORKSPACE/Henge.ipa"
+
+      - name: Hata olursa logun sonunu goster
+        if: failure()
+        run: |
+          f=Henge/ios/build/DerivedData.buildlog
+          if [ -f "$f" ]; then grep -nE "error:|fatal" "$f" | head -40; tail -n 60 "$f"; fi
+
+      - name: Henge.ipa dosyasini yukle
+        uses: actions/upload-artifact@v4
+        with:
+          name: Henge-buyuk-disk
+          path: Henge.ipa
+          if-no-files-found: error
