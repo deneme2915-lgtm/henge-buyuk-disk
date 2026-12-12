@@ -24,6 +24,9 @@ enum InstantResume {
         let stamp = info["HengeBuildDate"] as? String ?? "?"
         return "Henge \(version) (\(build)) \(commit) \(stamp) mac \(mac.id.uuidString) ram \(ramMB) cpus \(cpus) "
             + "screen \(mac.screen.width)x\(mac.screen.height) retina \(mac.isRetina)"
+            // "Disable guest sound" takes the sound device out of the machine: a save made with it cannot be
+            // restored without it (or the other way round), so it is part of what the save is for.
+            + (UserDefaults.standard.bool(forKey: EngineTuning.noSoundKey) ? " nosound" : "")
     }
 
     /// A whole saved Mac for these settings, and when it was saved.

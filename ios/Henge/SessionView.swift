@@ -160,7 +160,9 @@ struct SessionView: View {
                 controlsHidden = false
                 showRevealHint = false
             }
-            .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)) { _ in
+            // Posted on whichever thread the state changed on: @State is changed on the main thread only.
+            .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)
+                .receive(on: DispatchQueue.main)) { _ in
                 applyThermalState(ProcessInfo.processInfo.thermalState)
             }
             .onAppear { shown = layout.shown }
@@ -755,7 +757,7 @@ struct SessionView: View {
                 showWallpaperTip = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + 10) { showWallpaperTip = false }
             }
-            if EngineTuning.engineStats && tick % 60 == 0 { HengeLog.logFootprint("session") }
+            if tick % 30 == 0 { HengeLog.logFootprint("session") } // how close to the limit, for a memory kill leaves no crash report
             try? await Task.sleep(nanoseconds: 1_000_000_000)
         }
     }

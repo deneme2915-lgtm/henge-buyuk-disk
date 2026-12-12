@@ -39,7 +39,7 @@ enum Sharing {
                 UIPasteboard.general.string = String(cString: text)
                 free(text)
             }
-            let delay: UInt64 = helperRunning ? 1_000_000_000 : 5_000_000_000
+            let delay: UInt64 = helperRunning ? 500_000_000 : 5_000_000_000 // as before while the helper runs; idle without it
             try? await Task.sleep(nanoseconds: delay)
         }
     }

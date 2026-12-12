@@ -122,7 +122,7 @@ struct SettingsView: View {
                     }
                     .pickerStyle(.segmented)
                     Toggle("Adaptive thermal control", isOn: $adaptiveThermal)
-                    Toggle("Cool mode (efficiency cores)", isOn: $coolMode)
+                    Toggle("Cool mode", isOn: $coolMode)
                     Toggle("Pause Mac in background", isOn: $pauseInBackground)
                     Toggle("Disable guest sound", isOn: $noSound)
                     Toggle("Faster disk writes", isOn: $fastFlush)
@@ -137,7 +137,7 @@ struct SettingsView: View {
                     }
                     Text("A bigger code cache empties less often and takes more memory (about 1.75 times its size); Henge picks one by its memory limit: 1.5 GB where there is plenty, 512 MB where there is little. Applies the next time Henge opens. If JIT stops turning on, or a Mac closes Henge during setup, choose a smaller one.")
                         .font(.footnote).foregroundStyle(.secondary)
-                    Text("Adaptive thermal control automatically lowers vCPU priority and caps display FPS when this \(Device.name) gets hot. Cool mode runs guest CPUs at default QoS (favoring efficiency cores), caps refresh to 30 Hz and slows the kicker timer. Pause in background stops the Mac in RAM when you leave Henge even without Instant Resume. Engine stats logging is off by default to avoid hot-path overhead. Changes apply the next time a Mac starts.")
+                    Text("Adaptive thermal control automatically lowers vCPU priority and caps display FPS when this \(Device.name) gets hot. Cool mode runs guest CPUs at a lower priority (iOS may move them to efficiency cores), caps refresh to 30 Hz and slows the kicker timer. Pause in background stops the Mac in RAM once Henge is in the background, even without Instant Resume. Engine stats logging is off by default to avoid hot-path overhead. Changes apply the next time a Mac starts.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 .listRowBackground(Desk.card)

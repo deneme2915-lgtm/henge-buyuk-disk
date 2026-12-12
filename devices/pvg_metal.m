@@ -2626,13 +2626,10 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
         screen_dirty = NO;
         CAMetalLayer *target = layer; // retained across nextDrawable and a concurrent disconnect
         uint64_t generation = layer_generation, requests = screen_requests;
+        /* Paced only under a thermal cap below the Mac's refresh: otherwise every fresh frame and pointer move is
+           shown as it comes, as before (the pointer would otherwise move at HV_HZ on a 120 Hz screen). */
         uint32_t limit_fps = (fps_cap > 0 && fps_cap < base_fps) ? fps_cap : base_fps;
-        BOOL pace =
-#if TARGET_OS_IPHONE
-            limit_fps > 0;
-#else
-            fps_cap > 0;
-#endif
+        BOOL pace = fps_cap > 0 && fps_cap < base_fps;
         if (pace && last_present_time > 0) {
             double min_dt = 1.0 / (double)limit_fps;
             double elapsed = now_seconds() - last_present_time;

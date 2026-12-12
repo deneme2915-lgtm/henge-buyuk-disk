@@ -722,8 +722,12 @@ static const char uncool_script[] =
     "defaults delete com.apple.Siri StatusMenuVisible 2>/dev/null </dev/null\n"
     "killall Dock Finder 2>/dev/null\n"
     "if [ -r /dev/tty ]; then\n"
-    "  sudo sh -c 'mdutil -a -i on >/dev/null 2>&1; "
-    "defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticCheckEnabled -bool true; "
+    /* Everything cool_script turned off: Spotlight, Time Machine, and the three update settings (deleted, so
+       macOS's own defaults apply again). */
+    "  sudo sh -c 'mdutil -a -i on >/dev/null 2>&1; tmutil enable >/dev/null 2>&1; "
+    "defaults delete /Library/Preferences/com.apple.SoftwareUpdate AutomaticCheckEnabled 2>/dev/null; "
+    "defaults delete /Library/Preferences/com.apple.SoftwareUpdate AutomaticDownload 2>/dev/null; "
+    "defaults delete /Library/Preferences/com.apple.SoftwareUpdate AutomaticallyInstallMacOSUpdates 2>/dev/null; "
     "pmset -a lowpowermode 0 >/dev/null 2>&1 || true' </dev/tty || true\n"
     "fi\n"
     "echo 'Restored defaults (pick your wallpaper in System Settings > Wallpaper). Log out and back in.'\n";

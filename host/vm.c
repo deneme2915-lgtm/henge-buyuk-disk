@@ -411,11 +411,9 @@ static void stop_kicker(void) {
 static void *kicker_thread(void *unused) {
     (void)unused;
     const char *env = getenv("HV_KICK_US");
-#if TARGET_OS_IPHONE
-    uint32_t base_us = 2000;
-#else
+    /* 1 ms as before: the kick is when CPU 0 services devices (board_poll: network, input), so a longer tick is
+       latency the user feels. Cool mode (HV_KICK_US) and thermal pressure lengthen it on purpose. */
     uint32_t base_us = 1000;
-#endif
     if (env) {
         int v = atoi(env);
         if (v >= 500 && v <= 20000) base_us = (uint32_t)v;
@@ -426,7 +424,10 @@ static void *kicker_thread(void *unused) {
         int active = hv_machine_kick_active(&m);
         uint32_t sleep_us;
         if (!active) {
-            sleep_us = 10000; /* all guest CPUs are parked (WFI/off): avoid waking host cores at 1 kHz */
+            /* All guest CPUs are parked (WFI/off): no need to wake host cores at 1 kHz. Not much longer either: a
+               CPU that wakes just after this check is not kicked until the next tick, and runs that long without
+               servicing devices. */
+            sleep_us = base_us * 4 > 4000 ? base_us * 4 : 4000;
         } else {
             sleep_us = base_us;
             if (tlevel == 1 && sleep_us < 3000) sleep_us = 3000;

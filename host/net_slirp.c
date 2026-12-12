@@ -277,13 +277,12 @@ static void *net_thread(void *unused) {
         }
 
         /* Backpressure: if to_guest is near full, stop polling host sockets for POLLIN so
-           the OS TCP receive window naturally paces downloads instead of dropping frames. */
-        int bp = atomic_load_explicit(&to_guest.count, memory_order_acquire) >= TO_GUEST_HWM;
+           the OS TCP receive window naturally paces downloads instead of dropping frames.
+           Hysteresis: on at the high mark, off only once the guest has drained to the low mark
+           (hv_net_poll wakes this thread then). */
+        uint32_t queued = atomic_load_explicit(&to_guest.count, memory_order_acquire);
+        int bp = cur_backpressured ? queued > TO_GUEST_LWM : queued >= TO_GUEST_HWM;
         atomic_store_explicit(&rx_backpressured, bp, memory_order_seq_cst);
-        if (bp && atomic_load_explicit(&to_guest.count, memory_order_seq_cst) <= TO_GUEST_LWM) {
-            bp = 0;
-            atomic_store_explicit(&rx_backpressured, 0, memory_order_release);
-        }
         cur_backpressured = bp;
 
         uint32_t timeout = 1000;
@@ -334,13 +333,15 @@ static void dns_send(const uint8_t *frame, uint32_t len, int guest) {
     }
 }
 
-/* CPU thread: the guest sent a frame. Wake is coalesced in on_tx_done(). */
+/* CPU thread: the guest sent a frame. The network thread is woken at once (wake_net_thread coalesces: one pipe
+   write until that thread runs), so it drains to_host while a long burst of the transmit queue (up to 1024
+   descriptors) is still being read, instead of only at the end, when to_host (512) has overflowed. */
 static void transmit(void *opaque, const uint8_t *frame, uint32_t len) {
     (void)opaque;
     hv_net_tx_frames++;
     log_frame("tx", frame, len);
     if (hv_dns_proxy_take(frame, len, dns_send)) return;
-    push(&to_host, frame, len);
+    if (push(&to_host, frame, len)) wake_net_thread();
 }
 
 static void on_tx_done(void *opaque) {
