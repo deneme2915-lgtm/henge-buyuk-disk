@@ -180,7 +180,11 @@ static void display_set_page(HvPvgLite *p, uint64_t pa) {
 #define PUT32(off, v) (*(uint32_t *)(d + (off)) = (uint32_t)(v))
 #define PUTF(off, v) (*(float *)(d + (off)) = (v))
     PUT32(0x00, 1);
-    uint32_t width_mm = 400, height_mm = 400 * display_h / display_w; /* the same pixel density at any shape */
+    /* 400 mm up to 1920 wide (as before). Wider modes are sized as a 27" QHD monitor (597 mm for 2560 px, ~109 ppi,
+       the external display this is used with): in 400 mm, 2560 px read as a dense panel and macOS chose a scaled
+       mode, everything larger. At ~109 ppi it keeps 1x, one Mac pixel per monitor pixel. */
+    uint32_t width_mm = display_w > 1920 ? display_w * 597 / 2560 : 400;
+    uint32_t height_mm = width_mm * display_h / display_w; /* the same pixel density at any shape */
     if (display_mm_w && display_mm_h) width_mm = display_mm_w, height_mm = display_mm_h;
     PUT32(0x14, height_mm << 16 | width_mm);
     PUT32(0x18, 0x01000100);
