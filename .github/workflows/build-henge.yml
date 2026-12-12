@@ -1,0 +1,139 @@
+# .github/workflows/build-henge.yml
+#
+# Builds a Henge.ipa from your fork's main branch on a GitHub-hosted macOS
+# runner, no Mac needed. Free on a PUBLIC repo: public repos get unlimited
+# minutes on hosted runners, including macOS. On a private repo, macOS minutes
+# bill at 10x, so the free tier's ~2000 min/month is only ~200 macOS minutes.
+#
+# The IPA comes out unsigned with ad-hoc signing (package_ipa.sh's normal
+# output). SideStore/AltStore re-signs it with your certificate on install
+# and keeps the entitlements it can; increased-memory-limit only survives if
+# your certificate carries it, and Henge falls back to file-backed guest RAM
+# without it.
+
+name: Build Henge IPA
+
+# Manual only (Actions tab > Build Henge IPA > Run workflow): pushes to main don't build an IPA.
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+env:
+  HUSK_COMMIT: "afe83d45b31194c4cc9f7b3db7ec2c757db8346e"
+  HUSK: ${{ github.workspace }}/Husk
+  # The Makefile takes its slirp headers from IOS_DEPS, not HUSK:
+  #   IOS_DEPS ?= $(HOME)/Documents/Coding/Husk/build/ios-arm64/sysroot
+  # (HUSK is only read by ios/scripts/fetch_deps.sh.)
+  IOS_DEPS: ${{ github.workspace }}/Husk/build/ios-arm64/sysroot
+
+jobs:
+  build:
+    # Xcode 27 image (arm64). Free on public repos.
+    runs-on: xcode-27
+    timeout-minutes: 120
+
+    steps:
+      - name: Check out Henge (this fork)
+        uses: actions/checkout@v4
+        with:
+          path: Henge
+
+      # fetch_deps.sh copies prebuilt pieces out of a BUILT Husk checkout:
+      # StikJIT.xcframework (vendored in Husk's repo, comes with checkout),
+      # libhusk_rppairing.a (scripts/build_rppairing_ios.sh) and the
+      # libslirp/glib/intl/pcre2 static libs (scripts/build_ios.sh).
+      - name: Check out Husk
+        uses: actions/checkout@v4
+        with:
+          repository: Leviidev/Husk
+          ref: ${{ env.HUSK_COMMIT }}
+          path: Husk
+
+      - name: Cache Husk's sources and prebuilt iOS pieces
+        uses: actions/cache@v4
+        with:
+          path: |
+            Husk/third_party/build
+            Husk/build
+          key: husk-ios-arm64-${{ env.HUSK_COMMIT }}-${{ hashFiles('Husk/scripts/build_ios.sh', 'Husk/scripts/fetch_sources.sh') }}
+
+      - name: Install build tools
+        run: |
+          set -euxo pipefail
+          brew install xcodegen meson ninja pkg-config
+          # Runner images ship rustup; add the iOS target if it's missing.
+          rustup target add aarch64-apple-ios || {
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+            rustup target add aarch64-apple-ios
+          }
+
+      # build_ios.sh builds from third_party/build/<name>; the sources are
+      # fetched by fetch_sources.sh, which Husk's own ci_build.sh runs first.
+      - name: Fetch Husk's third-party sources
+        working-directory: Husk
+        run: bash scripts/fetch_sources.sh
+
+      # Henge only needs these three sysroot pieces: libffi (a glib dep),
+      # glib (whose meson subprojects also produce libpcre2-8 and libintl),
+      # and libslirp (the guest network). Skip Husk's pixman/libucontext/qemu
+      # stages entirely: that's the Android emulator, minutes instead of an
+      # hour-plus.
+      - name: Build the iOS libraries Henge needs
+        working-directory: Husk
+        run: bash scripts/build_ios.sh libffi glib libslirp || { tail -n 60 build/logs/*.log; exit 1; }
+
+      - name: Build Husk's on-device pairing library
+        working-directory: Husk
+        run: bash scripts/build_rppairing_ios.sh
+
+      - name: Copy prebuilt deps into Henge
+        working-directory: Henge
+        run: zsh ios/scripts/fetch_deps.sh
+
+      - name: Build the restore stack (libirecovery, usbmuxd, idevicerestore)
+        working-directory: Henge
+        run: zsh tools/build_ios_restore.sh
+
+      - name: Build the engine
+        working-directory: Henge
+        run: make ios-lib
+
+      - name: Package Henge.ipa
+        working-directory: Henge
+        run: |
+          set -euxo pipefail
+          mkdir -p "$HOME/Desktop"
+          zsh ios/scripts/package_ipa.sh
+          cp "$HOME/Desktop/Henge.ipa" "$GITHUB_WORKSPACE/Henge.ipa"
+          shasum -a 256 "$GITHUB_WORKSPACE/Henge.ipa"
+
+      - name: Upload Henge.ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: Henge-ipa-${{ github.sha }}
+          path: Henge.ipa
+          if-no-files-found: error
+
+      - name: Package Henge.tipa
+        working-directory: Henge
+        run: |
+          set -euxo pipefail
+          mkdir -p "$HOME/Desktop"
+          zsh ios/scripts/package_ipa.sh --trollstore
+          cp "$HOME/Desktop/Henge.tipa" "$GITHUB_WORKSPACE/Henge.tipa"
+          shasum -a 256 "$GITHUB_WORKSPACE/Henge.tipa"
+
+      - name: Upload Henge.tipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: Henge-tipa-${{ github.sha }}
+          path: Henge.tipa
+          if-no-files-found: error
+
+      - name: Show build log tail on failure
+        if: failure()
+        run: |
+          f=Henge/ios/build/DerivedData.buildlog
+          if [ -f "$f" ]; then grep -nE "error:|fatal" "$f" | head -40; tail -n 60 "$f"; fi
