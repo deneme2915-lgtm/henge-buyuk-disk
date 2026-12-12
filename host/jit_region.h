@@ -20,6 +20,8 @@ typedef struct HvJitRegion {
     size_t capacity;    /* in instructions */
     size_t used;        /* in instructions */
     size_t limit;       /* in instructions; 0: all of it (HV_JIT_CAP: a smaller cache in the same region, to compare) */
+    size_t win_start;   /* active ring partition start (in instructions) */
+    size_t win_end;     /* active ring partition end (in instructions; 0: use limit/capacity) */
     int owned;          /* mapped here (closed here) rather than handed in */
 } HvJitRegion;
 
@@ -40,6 +42,8 @@ void hv_jit_finish_branch(HvJitRegion *region, uint32_t *word);
 
 /* Space for `words` instructions, or NULL when the region is full. */
 uint32_t *hv_jit_reserve(HvJitRegion *region, size_t words);
+void hv_jit_set_window(HvJitRegion *region, size_t start, size_t end);
+void hv_jit_poison_range(HvJitRegion *region, uint32_t *start, size_t words);
 void hv_jit_reset(HvJitRegion *region);
 
 #endif

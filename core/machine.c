@@ -34,12 +34,14 @@ static void knobs_init(void) {
        entries stale, not just the incoming one's). It was worth ~3% on a process-spawn loop; not worth guest memory. */
     if (!getenv("HV_IJC_PAGES")) hv_knob[HV_K_IJCPAGES] = 1;
     if (!getenv("HV_DNS_PROXY")) hv_knob[HV_K_DNSPROXY] = 1;
+    if (!getenv("HV_HOIST_CHECK")) hv_knob[HV_K_HOIST] = 1;
 }
 
 int hv_knob_set(HvMachine *m, const char *name, int value) {
     for (int i = 0; i < HV_K_COUNT; i++)
         if (!strcmp(name, hv_knob_names[i])) {
             hv_knob[i] = value;
+            __atomic_store_n(&m->flush_full_req, 1, __ATOMIC_SEQ_CST);
             __atomic_store_n(&m->flush_pending, 1, __ATOMIC_SEQ_CST);
             hv_machine_kick_all(m);
             return 1;
@@ -58,6 +60,29 @@ int hv_machine_init_jit(HvMachine *m, void *rx, void *rw, size_t jit_bytes) {
     memset(m, 0, sizeof *m);
     if (hv_jit_region_attach(&m->jit, rx, rw, jit_bytes) != 0) return -1;
     return init_rest(m);
+}
+
+void hv_jit_setup_parts(HvMachine *m) {
+    size_t cap = (m->jit.limit && m->jit.limit < m->jit.capacity) ? m->jit.limit : m->jit.capacity;
+    uint32_t parts = 1;
+    if (cap >= (size_t)HV_JIT_PARTS * 64 * 1024 && m->max_blocks >= HV_JIT_PARTS * 1024 && m->max_slots >= HV_JIT_PARTS * 1024)
+        parts = HV_JIT_PARTS;
+    m->jit_parts = parts;
+    m->active_part = 0;
+    m->part_blocks = m->max_blocks / parts;
+    m->part_slots = m->max_slots / parts;
+    memset(m->part_nblocks, 0, sizeof m->part_nblocks);
+    memset(m->part_nslots, 0, sizeof m->part_nslots);
+    memset(m->part_gen, 0, sizeof m->part_gen);
+    size_t cur = 0;
+    for (uint32_t p = 0; p < parts; p++) {
+        size_t end = (p + 1 == parts) ? (cap & ~(size_t)1) : (((cap * (p + 1)) / parts) & ~(size_t)1);
+        m->part_start[p] = cur;
+        m->part_end[p] = end;
+        cur = end;
+    }
+    m->part_gen[0] = m->jit_gen;
+    hv_jit_set_window(&m->jit, m->part_start[0], m->part_end[0]);
 }
 
 static int init_rest(HvMachine *m) {
@@ -86,7 +111,7 @@ static int init_rest(HvMachine *m) {
     /* On unless asked: the Mac bench (2026-11-08) posted 130-400 raced remote drops/s with it against 710-1370
        without (most walks a drop met were of other pages), and the phone's login storm waits up to 24% of a CPU. */
     hv_knob[HV_K_WALKLOG] = getenv("HV_WALK_LOG") ? atoi(getenv("HV_WALK_LOG")) : 1;
-    if (getenv("HV_HOIST_CHECK")) hv_knob[HV_K_HOIST] = atoi(getenv("HV_HOIST_CHECK"));
+    hv_knob[HV_K_HOIST] = getenv("HV_HOIST_CHECK") ? atoi(getenv("HV_HOIST_CHECK")) : 1;
     /* On unless asked: a code change used to drop every CPU's whole branch cache (~100/s with JavaScriptCore's JIT
        on the Mac bench, 300-390K refills/s after); now only the page's targets (Mac 2026-11-09: resets 195 -> 2/s,
        a JIT check of 200 recompiled functions correct; bench times the same within noise). */
@@ -121,10 +146,11 @@ static int init_rest(HvMachine *m) {
     m->slot_site = calloc(m->max_slots, sizeof *m->slot_site);
     m->slot_stub = calloc(m->max_slots, sizeof *m->slot_stub);
     m->slot_cond = calloc(m->max_slots, sizeof *m->slot_cond);
+    m->slot_cond_orig = calloc(m->max_slots, sizeof *m->slot_cond_orig);
     m->slot_xa = calloc(m->max_slots, sizeof *m->slot_xa);
     m->slot_xpa = calloc(m->max_slots, sizeof *m->slot_xpa);
     m->slot_xnext = calloc(m->max_slots, sizeof *m->slot_xnext);
-    if (!m->slots || !m->slot_site || !m->slot_stub || !m->slot_cond || !m->slot_xa || !m->slot_xpa || !m->slot_xnext) return -1;
+    if (!m->slots || !m->slot_site || !m->slot_stub || !m->slot_cond || !m->slot_cond_orig || !m->slot_xa || !m->slot_xpa || !m->slot_xnext) return -1;
     for (int i = 0; i < HV_MAX_CPUS; i++) { /* untouched pages cost nothing, so every CPU gets its tables now */
         HvPerCpu *p = &m->percpu[i];
         p->ijc = calloc(HV_IJC_TABLES * HV_IJC_TABLE_BYTES / 8, 8);
@@ -137,6 +163,7 @@ static int init_rest(HvMachine *m) {
             if (!p->stash[k].slot || !p->stash[k].ent) return -1;
         }
     }
+    hv_jit_setup_parts(m);
     return 0;
 }
 
@@ -433,6 +460,7 @@ void hv_machine_free(HvMachine *m) {
     free(m->slot_site);
     free(m->slot_stub);
     free(m->slot_cond);
+    free(m->slot_cond_orig);
     free(m->slot_xa);
     free(m->slot_xpa);
     free(m->slot_xnext);

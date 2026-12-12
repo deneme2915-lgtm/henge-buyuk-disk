@@ -17,40 +17,123 @@
 
 void hv_flush_blocks(HvMachine *m) {
     /* Every other CPU is parked (stop_the_world): the one moment the TLB layout can change. */
-    if ((hv_knob[HV_K_TLBT] != 0) != hv_tlb_tmajor) {
-        hv_tlb_tmajor = hv_knob[HV_K_TLBT] != 0;
-        for (int i = 0; i < m->ncpus; i++)
-            if (m->cpus[i]) {
-                m->cpus[i]->nkernel_fills = HV_KERNEL_FILLS + 1; /* the logs hold slots of the old layout: clear it all */
-                hv_tlb_flush(m->cpus[i]);
-            }
-    }
-    m->stats.block_flushes++;
-    __atomic_add_fetch(&m->jit_gen, 1, __ATOMIC_SEQ_CST);
-    for (int i = 0; i < m->ncpus; i++)
-        if (m->cpus[i]) {
-            hv_ijc_reset(m->cpus[i], 0);
-            hv_ijc_reset(m->cpus[i], 1);
-            hv_ret_clear(m->cpus[i]); /* they point at code that is going */
-            memset(m->percpu[i].jc, 0, sizeof m->percpu[i].jc);
-        }
-    memset(m->hash, 0, sizeof m->hash);
-    m->nblocks = 0;
-    m->nslots = 0;
-    m->nxchained = 0;
-    for (int i = 0; i < m->nram; i++) memset(m->ram[i].xhead, 0, m->ram[i].npages * sizeof *m->ram[i].xhead); /* slots restart from 0 */
-    hv_jit_reset(&m->jit);
-    m->jit.limit = hv_knob[HV_K_JITCAP] > 0 ? ((size_t)hv_knob[HV_K_JITCAP] << 20) / sizeof(uint32_t) : 0; /* MB of it to use (testing) */
-    /* HV_JIT_POISON: nothing old is left to run, so a stale pointer faults where it is used. */
+    size_t want_limit = hv_knob[HV_K_JITCAP] > 0 ? ((size_t)hv_knob[HV_K_JITCAP] << 20) / sizeof(uint32_t) : 0; /* MB of it to use (testing) */
+    int tlb_changed = (hv_knob[HV_K_TLBT] != 0) != hv_tlb_tmajor;
+    int do_full = (m->jit_parts <= 1) || __atomic_exchange_n(&m->flush_full_req, 0, __ATOMIC_SEQ_CST) ||
+                  tlb_changed || (want_limit != m->jit.limit);
+    /* HV_JIT_POISON: nothing evicted/dropped is left runnable, so a stale pointer faults where it is used. */
     static int poison = -1;
     if (poison < 0) poison = getenv("HV_JIT_POISON") != NULL;
     m->gen_checks = poison;
-    if (poison) {
-        size_t bytes = (size_t)m->jit.capacity * 4;
-        uint32_t *rw = (uint32_t *)((uint8_t *)m->jit.base + m->jit.rw_diff);
-        for (size_t i = 0; i < bytes / 4; i++) rw[i] = 0;
-        hv_jit_finish(&m->jit, m->jit.base, m->jit.capacity);
+
+    if (do_full) {
+        if (tlb_changed) {
+            hv_tlb_tmajor = hv_knob[HV_K_TLBT] != 0;
+            for (int i = 0; i < m->ncpus; i++)
+                if (m->cpus[i]) {
+                    m->cpus[i]->nkernel_fills = HV_KERNEL_FILLS + 1; /* the logs hold slots of the old layout: clear it all */
+                    hv_tlb_flush(m->cpus[i]);
+                }
+        }
+        m->stats.block_flushes++;
+        __atomic_add_fetch(&m->jit_gen, 1, __ATOMIC_SEQ_CST);
+        for (int i = 0; i < m->ncpus; i++)
+            if (m->cpus[i]) {
+                hv_ijc_reset(m->cpus[i], 0);
+                hv_ijc_reset(m->cpus[i], 1);
+                hv_ret_clear(m->cpus[i]); /* they point at code that is going */
+                memset(m->percpu[i].jc, 0, sizeof m->percpu[i].jc);
+            }
+        memset(m->hash, 0, sizeof m->hash);
+        m->nblocks = 0;
+        m->nslots = 0;
+        m->nxchained = 0;
+        for (int i = 0; i < m->nram; i++) memset(m->ram[i].xhead, 0, m->ram[i].npages * sizeof *m->ram[i].xhead); /* slots restart from 0 */
+        hv_jit_reset(&m->jit);
+        m->jit.limit = want_limit;
+        hv_jit_setup_parts(m);
+        if (poison) hv_jit_poison_range(&m->jit, m->jit.base, m->jit.capacity);
+        return;
     }
+
+    m->stats.block_flushes++;
+    uint32_t new_gen = __atomic_add_fetch(&m->jit_gen, 1, __ATOMIC_SEQ_CST);
+    uint32_t evict = (m->active_part + 1) % m->jit_parts;
+    uint32_t *ev_lo = m->jit.base + m->part_start[evict], *ev_hi = m->jit.base + m->part_end[evict];
+    uint64_t ev_lo_u = (uint64_t)(uintptr_t)ev_lo, ev_hi_u = (uint64_t)(uintptr_t)ev_hi;
+    uint32_t ev_slot_lo = evict * m->part_slots, ev_slot_hi = ev_slot_lo + m->part_slots;
+
+    if (m->part_nblocks[evict] > 0 || m->part_nslots[evict] > 0) {
+        for (int i = 0; i < m->ncpus; i++)
+            if (m->cpus[i]) {
+                hv_ijc_reset(m->cpus[i], 0);
+                hv_ijc_reset(m->cpus[i], 1);
+                hv_ret_clear(m->cpus[i]);
+                memset(m->percpu[i].jc, 0, sizeof m->percpu[i].jc);
+            }
+        for (uint32_t h = 0; h < HV_BLOCK_HASH; h++) {
+            HvBlock **pp = &m->hash[h];
+            while (*pp) {
+                if ((*pp)->part == evict) *pp = (*pp)->next;
+                else pp = &(*pp)->next;
+            }
+        }
+        for (int i = 0; i < m->nram; i++) {
+            HvRam *r = &m->ram[i];
+            for (size_t pg = 0; pg < r->npages; pg++) {
+                uint32_t *pp = &r->xhead[pg];
+                while (*pp) {
+                    uint32_t idx = *pp - 1;
+                    uint64_t tgt = m->slots[idx];
+                    if ((idx >= ev_slot_lo && idx < ev_slot_hi) || (tgt >= ev_lo_u && tgt < ev_hi_u)) {
+                        *pp = m->slot_xnext[idx];
+                        m->slot_xnext[idx] = 0;
+                        m->slot_xpa[idx] = 0;
+                        m->nxchained--;
+                    } else {
+                        pp = &m->slot_xnext[idx];
+                    }
+                }
+            }
+        }
+        for (uint32_t p = 0; p < m->jit_parts; p++) {
+            if (p == evict) continue;
+            uint32_t used_s = m->part_nslots[p];
+            if (used_s > m->part_slots) used_s = m->part_slots;
+            uint32_t base_s = p * m->part_slots;
+            for (uint32_t k = 0; k < used_s; k++) {
+                uint32_t idx = base_s + k;
+                uint64_t tgt = m->slots[idx];
+                if (tgt >= ev_lo_u && tgt < ev_hi_u) {
+                    m->slots[idx] = 0;
+                    uint32_t *site = m->slot_site[idx];
+                    uint32_t *stub = m->slot_stub[idx];
+                    if (site && stub) {
+                        int64_t off = stub - site;
+                        if (off >= -(1 << 25) && off < (1 << 25)) {
+                            uint32_t insn = 0x14000000u | (uint32_t)(off & 0x3ffffff);
+                            hv_jit_write(&m->jit, site, &insn, 4);
+                            hv_jit_finish(&m->jit, site, 1);
+                        }
+                    }
+                    uint32_t *cond = m->slot_cond[idx];
+                    if (cond && m->slot_cond_orig[idx]) {
+                        uint32_t orig = m->slot_cond_orig[idx];
+                        hv_jit_write(&m->jit, cond, &orig, 4);
+                        hv_jit_finish(&m->jit, cond, 1);
+                    }
+                }
+            }
+        }
+        m->nblocks -= (int)m->part_nblocks[evict];
+        m->part_nblocks[evict] = 0;
+        m->part_nslots[evict] = 0;
+        if (poison) hv_jit_poison_range(&m->jit, ev_lo, (size_t)(ev_hi - ev_lo));
+    }
+
+    m->active_part = evict;
+    m->part_gen[evict] = new_gen;
+    hv_jit_set_window(&m->jit, m->part_start[evict], m->part_end[evict]);
 }
 
 /* Parked: not running guest code, nor using its TLB, so other CPUs need not
@@ -154,7 +237,8 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
         gen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
     }
     /* Translate without the lock, into this thread's buffer... */
-    HvBlock nb = {.va = va, .pa = pa, .flags = flags, .gen = gen, .ram = ram, .pg = pg, .maker = cpu->index + 1, .jit_gen = __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST)};
+    uint32_t part = m->active_part;
+    HvBlock nb = {.va = va, .pa = pa, .flags = flags, .gen = gen, .ram = ram, .pg = pg, .maker = cpu->index + 1, .part = (uint8_t)part, .jit_gen = m->part_gen[part]};
     uint64_t t0 = m->stats_interval ? mach_absolute_time() : 0;
     uint8_t phase0 = cpu->pc_state ? cpu->pc_state->phase : 0;
     if (cpu->pc_state) __atomic_store_n(&cpu->pc_state->phase, HV_PHASE_TRANSLATE, __ATOMIC_RELAXED);
@@ -167,13 +251,13 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     }
     /* ...and place it in the region (space is reserved atomically, so no lock either)... */
     size_t used0 = m->jit.used;
-    if (hv_translate_place(m, &nb) != 0) { /* JIT region full: start over */
+    if (hv_translate_place(m, &nb) != 0) { /* active partition full: rotate or start over */
         pthread_mutex_lock(&m->tr_mu);
         m->stats.flush_full++;
         goto flush;
     }
-    if (m->gen_checks && nb.jit_gen != __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST))
-        fprintf(stderr, "hengevm: cpu %u translated across a flush: gen %u to %u, placed at rx+%llx, used %llx, active %d\n", cpu->index, nb.jit_gen, m->jit_gen, (unsigned long long)(nb.code - m->jit.base) * 4, (unsigned long long)m->jit.used * 4, cpu->pc_state->active);
+    if (m->gen_checks && nb.jit_gen != __atomic_load_n(&m->part_gen[nb.part], __ATOMIC_SEQ_CST))
+        fprintf(stderr, "hengevm: cpu %u translated across a flush: gen %u to %u, placed at rx+%llx, used %llx, active %d\n", cpu->index, nb.jit_gen, m->part_gen[nb.part], (unsigned long long)(nb.code - m->jit.base) * 4, (unsigned long long)m->jit.used * 4, cpu->pc_state->active);
     block_dump(&nb, code);
     /* ...then take the lock only to publish it. */
     if (pthread_mutex_trylock(&m->tr_mu) != 0) {
@@ -190,15 +274,15 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
         jc[j].va = va, jc[j].b = b;
         return b;
     }
-    if ((uint32_t)m->nblocks >= m->max_blocks || m->flush_pending) {
+    if (m->part_nblocks[nb.part] >= m->part_blocks || m->flush_pending) {
         m->stats.flush_full++;
         goto flush;
     }
-    b = &m->blocks[m->nblocks];
+    b = &m->blocks[nb.part * m->part_blocks + m->part_nblocks[nb.part]];
     *b = nb;
     m->stats.translations++;
     if (m->stats_interval) {
-        m->stats.translated_words += m->jit.used - used0;
+        if (m->jit.used >= used0) m->stats.translated_words += m->jit.used - used0;
         static uint64_t seen_va[1 << 18], seen_vapa[1 << 18]; /* was this code translated before? (hashed, so approximate) */
         uint32_t hv = (uint32_t)(((va >> 2) ^ flags) * 0x9e3779b97f4a7c15ull >> 40);
         uint32_t hp = (uint32_t)((((va >> 2) ^ flags) * 0x9e3779b97f4a7c15ull ^ pa * 0xc2b2ae3d27d4eb4full) >> 40);
@@ -207,6 +291,7 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
         seen_va[hv >> 6] |= 1ull << (hv & 63);
         seen_vapa[hp >> 6] |= 1ull << (hp & 63);
     }
+    m->part_nblocks[nb.part]++;
     m->nblocks++;
     b->next = m->hash[h];
     __atomic_store_n(&m->hash[h], b, __ATOMIC_RELEASE);
@@ -418,13 +503,17 @@ void hv_debug_el0_in_kernel(HvCpu *cpu, const char *what) {
         {
             HvMachine *m = cpu->m;
             uint32_t *host = (uint32_t *)(uintptr_t)cpu->helper_ret; /* the block's blr into hv_helper_entry */
-            int lo = 0, hi = m->nblocks - 1;
+            uint32_t part = 0;
+            for (uint32_t p = 0; p < m->jit_parts; p++)
+                if (host >= m->jit.base + m->part_start[p] && host < m->jit.base + m->part_end[p]) { part = p; break; }
+            int base = (int)(part * m->part_blocks), cnt = (int)m->part_nblocks[part];
+            int lo = base, hi = base + cnt - 1;
             while (lo < hi) {
                 int mid = (lo + hi + 1) / 2;
                 if (m->blocks[mid].code <= host) lo = mid;
                 else hi = mid - 1;
             }
-            HvBlock *b = m->nblocks ? &m->blocks[lo] : NULL;
+            HvBlock *b = cnt ? &m->blocks[lo] : NULL;
             fprintf(stderr, "hengevm: el0 runs kernel code: block %llx flags %u (index %d of %d), flushes %llu, last stub %llx, "
                             "miss site %llx\n  recent:", b ? (unsigned long long)b->va : 0ull, b ? b->flags : 0, lo, m->nblocks,
                     (unsigned long long)m->stats.block_flushes, (unsigned long long)cpu->last_stub,
@@ -514,7 +603,7 @@ static void print_profile(HvMachine *m) {
     for (; m->prof_tail != head; m->prof_tail++) {
         uint32_t *pc = (uint32_t *)(uintptr_t)m->prof[m->prof_tail & (HV_PROF_RING - 1)];
         total++;
-        if (pc < m->jit.base || pc >= m->jit.base + m->jit.used || !m->nblocks) {
+        if (pc < m->jit.base || pc >= m->jit.base + m->jit.capacity || !m->nblocks) {
             outside++;
             Dl_info di;
             const char *name = dladdr(pc, &di) && di.dli_sname ? di.dli_sname : "?";
@@ -533,7 +622,13 @@ static void print_profile(HvMachine *m) {
             if (k < nfn) fn[k].n++;
             continue;
         }
-        int lo = 0, hi = m->nblocks - 1;
+        uint32_t part = 0;
+        int found_part = 0;
+        for (uint32_t p = 0; p < m->jit_parts; p++)
+            if (pc >= m->jit.base + m->part_start[p] && pc < m->jit.base + m->part_end[p]) { part = p; found_part = 1; break; }
+        if (!found_part || !m->part_nblocks[part]) { outside++; continue; }
+        int base = (int)(part * m->part_blocks);
+        int lo = base, hi = base + (int)m->part_nblocks[part] - 1;
         while (lo < hi) {
             int mid = (lo + hi + 1) / 2;
             if (m->blocks[mid].code <= pc) lo = mid;
@@ -597,6 +692,11 @@ static void print_stats(HvCpu *cpu, int force) {
     double dt = (double)(now - last_t) / 24e6;
     HvStats *s = &m->stats;
 #define RATE(f) ((double)(s->f - last.f) / dt)
+    size_t jit_words_used = 0;
+    for (uint32_t p = 0; p < m->jit_parts; p++) {
+        if (p == m->active_part) jit_words_used += m->jit.used - m->part_start[p];
+        else if (m->part_nblocks[p]) jit_words_used += m->part_end[p] - m->part_start[p];
+    }
     fprintf(stderr,
             "stats %5.0fs: blocks %.2fM/s, translated %.0f/s (again: va %.0f%% va+pa %.0f%%; %.0f%% of time, %.1f insns, %.1fx), slow mem %.0fK/s, mrs %.0fK/s msr %.0fK/s sys %.0fK/s, "
             "exc %.0f/s irq %.0f/s, tlb flush %.0f/s, fetch walks %.0fK/s, wfi %.0f/s (%.0f%% idle), flushes %.0f/s (smc %.0f ic %.0f full %.0f), blocks held %d (%.0f MB, %llu full flushes), chained %.0f/s ijc fills %.0fK/s resets %.0f/s, el%u pc %llx\n",
@@ -604,7 +704,7 @@ static void print_stats(HvCpu *cpu, int force) {
             RATE(helper[HV_OP_MRS]) / 1e3, RATE(helper[HV_OP_MSR]) / 1e3, RATE(helper[HV_OP_SYS]) / 1e3,
             RATE(exceptions), RATE(interrupts), RATE(tlb_flushes), RATE(fetch_walks) / 1e3, RATE(wfi),
             100.0 * (double)(s->wfi_ticks - last.wfi_ticks) / (double)(now - last_t), RATE(block_flushes), RATE(flush_smc),
-            RATE(flush_ic), RATE(flush_full), m->nblocks, (double)m->jit.used * 4 / (1 << 20), (unsigned long long)s->flush_full, RATE(chained), RATE(ijc_fills) / 1e3, RATE(ijc_resets), cpu->el,
+            RATE(flush_ic), RATE(flush_full), m->nblocks, (double)jit_words_used * 4 / (1 << 20), (unsigned long long)s->flush_full, RATE(chained), RATE(ijc_fills) / 1e3, RATE(ijc_resets), cpu->el,
             (unsigned long long)cpu->pc);
     {
         double tot = 0;
@@ -773,8 +873,8 @@ static void print_stats(HvCpu *cpu, int force) {
    jump gets a block that just wrote its own page back to the dispatcher. */
 static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
     uint32_t idx = (uint32_t)(slot - m->slots);
-    if (m->gen_checks && (b->jit_gen != m->jit_gen || (m->slot_site[idx] && (uint64_t)(m->slot_site[idx] - m->jit.base) >= m->jit.used)))
-        fprintf(stderr, "hengevm: chain slot %u site %p to rx+%llx va %llx: block gen %u now %u\n", idx, (void *)m->slot_site[idx], (unsigned long long)(b->code - m->jit.base) * 4, (unsigned long long)b->va, b->jit_gen, m->jit_gen);
+    if (m->gen_checks && (b->jit_gen != m->part_gen[b->part] || (m->slot_site[idx] && (uint64_t)(m->slot_site[idx] - m->jit.base) >= m->jit.capacity)))
+        fprintf(stderr, "hengevm: chain slot %u site %p to rx+%llx va %llx: block gen %u now %u\n", idx, (void *)m->slot_site[idx], (unsigned long long)(b->code - m->jit.base) * 4, (unsigned long long)b->va, b->jit_gen, m->part_gen[b->part]);
     uint64_t xa = m->slot_xa[idx];
     if (xa) {
         /* From another page: only to the block in the physical page the exit's
@@ -816,6 +916,7 @@ static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
     uint32_t *cond = m->slot_cond[idx];
     if (cond) { /* the conditional branch to that stub, too */
         uint32_t insn = *cond;
+        if (!m->slot_cond_orig[idx]) m->slot_cond_orig[idx] = insn;
         if (hv_branch_retarget(&insn, b->code - cond)) {
             hv_jit_write(&m->jit, cond, &insn, 4);
             hv_jit_finish(&m->jit, cond, 1);
@@ -1150,8 +1251,8 @@ static int run_loop(HvCpu *cpu, int one) {
         cpu->icount++;
         m->stats.blocks++;
         if (m->stats_interval && cpu->index == 0 && (m->stats.blocks & 0xffff) == 0) print_stats(cpu, 0);
-        if (m->gen_checks && ((uint64_t)(b->code - m->jit.base) >= m->jit.used || b->jit_gen != __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST)))
-            fprintf(stderr, "hengevm: cpu %u entering %p (rx+%llx, used %llx) for va %llx: block gen %u, now %u, maker %u\n", cpu->index, (void *)b->code, (unsigned long long)(b->code - m->jit.base) * 4, (unsigned long long)m->jit.used * 4, (unsigned long long)b->va, b->jit_gen, m->jit_gen, b->maker);
+        if (m->gen_checks && ((uint64_t)(b->code - m->jit.base) >= m->jit.capacity || b->jit_gen != __atomic_load_n(&m->part_gen[b->part], __ATOMIC_SEQ_CST)))
+            fprintf(stderr, "hengevm: cpu %u entering %p (rx+%llx, used %llx) for va %llx: block gen %u, now %u, maker %u\n", cpu->index, (void *)b->code, (unsigned long long)(b->code - m->jit.base) * 4, (unsigned long long)m->jit.used * 4, (unsigned long long)b->va, b->jit_gen, m->part_gen[b->part], b->maker);
         hv_enter(cpu, b->code);
 
         if (cpu->exit_reason == HV_EXIT_BRANCH && cpu->last_stub && m->chain) {

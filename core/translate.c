@@ -398,8 +398,9 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
     int same_page = (target & ~((1ull << HV_TLB_PAGE_BITS) - 1)) == e->page;
     uint64_t xa = same_page ? 0 : cross_addend(e, target);
     if (same_page || xa) {
-        slot_index = __atomic_fetch_add(&e->m->nslots, 1, __ATOMIC_RELAXED); /* translations run in parallel */
-        if (slot_index >= e->m->max_slots) slot_index = ~0u; /* out of slots until the next flush: no chaining */
+        uint32_t part = __atomic_load_n(&e->m->active_part, __ATOMIC_ACQUIRE);
+        uint32_t local = __atomic_fetch_add(&e->m->part_nslots[part], 1, __ATOMIC_RELAXED); /* translations run in parallel */
+        if (local < e->m->part_slots) slot_index = part * e->m->part_slots + local; /* out of slots until the next flush: no chaining */
     }
     if (slot_index == ~0u) {
         /* Another page may be remapped under us, so look it up by VA instead of chaining. */
@@ -414,6 +415,7 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
     *slot = 0;
     e->m->slot_site[slot_index] = NULL; /* until placed: what it held is a dropped block's */
     e->m->slot_cond[slot_index] = NULL;
+    e->m->slot_cond_orig[slot_index] = 0;
     e->m->slot_xa[slot_index] = xa;
     e->m->slot_xpa[slot_index] = 0;
     uint32_t to_exit = ~0u;
@@ -1082,11 +1084,16 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         put(e, UBFM_X(U, U, HV_TLB_PAGE_BITS, 63));
     }
     put(e, CBNZ_X(U));
-    /* Writeback forms change their base, and the retry recomputes it: those
-       (and RMW, exclusive and vector forms) go straight to the helper. */
-    int can_refill = !vec_kind && !rmw && op.mode != HV_ADDR_PRE && op.mode != HV_ADDR_POST && op.bytes <= 64 && !e->slow_mem;
-    /* hv_tlb_refill's flags: bit 9 set (so never 0), bit 0 write, bits 2..1 the table, 8..3 bytes - 1 */
-    uint32_t rflags = can_refill ? 1u << 9 | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0;
+    /* Base writeback happens after the TLB check and memory access, so on a miss
+       the base register is still untouched and retry recomputes cleanly.
+       Vector loads/stores are safe too because hv_tlb_refill is built with
+       -mgeneral-regs-only and preserves all SIMD registers. Bit 10 marks
+       alignment-checked ops so misaligned accesses go straight to the helper. */
+    int can_refill = !rmw && op.bytes >= 1 && op.bytes <= 64 && !e->slow_mem;
+    /* hv_tlb_refill's flags: bit 10 align check, bit 9 set (so never 0), bit 0 write, bits 2..1 the table, 8..3 bytes - 1 */
+    uint32_t rflags = can_refill ? (1u << 9) | (op.align && op.bytes > 1 ? (1u << 10) : 0u) |
+                                   (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3
+                                 : 0;
     put_ool(e, (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U},
                      /* The exact recheck for a page's last 15 bytes costs 6 words in every access's slow path (on by default,
                         see machine.c); with HV_RECHECK=0 such an access takes the refill, which sends it to the helper. */
@@ -2047,8 +2054,10 @@ static __thread struct {
 static int chunk_take(HvMachine *m, uint32_t hot, uint32_t cold, uint32_t **hot_at, uint32_t **cold_at) {
     uint64_t gen = __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST);
     if (chunk.m != m || chunk.gen != gen || !chunk.hot || (size_t)(chunk.cold - chunk.hot) < (size_t)hot + cold) {
+        size_t psize = m->jit.win_end ? (m->jit.win_end - m->jit.win_start) : m->jit.capacity;
         size_t want = JIT_CHUNK_WORDS;
-        if (want > m->jit.capacity) want = m->jit.capacity;
+        if (psize >= 8192 && want > psize / 4) want = (psize / 4) & ~(size_t)1;
+        if (want > psize) want = psize;
         if (want < (size_t)hot + cold) want = (size_t)hot + cold;
         uint32_t *p = hv_jit_reserve(&m->jit, want);
         if (!p) {
@@ -2095,7 +2104,10 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
         uint32_t at = e->site[k].at;
         int64_t off = code - ((e->site[k].cold ? cold : dst) + at);
         if (off >= -(1 << 25) && off < (1 << 25)) (e->site[k].cold ? e->cold : e->hot)[at] = 0x14000000u | (uint32_t)(off & 0x3ffffff);
-        if (e->site[k].has_cond) hv_branch_retarget(&e->hot[e->site[k].cond_at], code - (dst + e->site[k].cond_at));
+        if (e->site[k].has_cond) {
+            m->slot_cond_orig[slot] = e->hot[e->site[k].cond_at];
+            hv_branch_retarget(&e->hot[e->site[k].cond_at], code - (dst + e->site[k].cond_at));
+        }
         if (m->stats_interval) m->stats.chained_early++;
     }
     if (e->flat) {
@@ -2109,9 +2121,15 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
     hv_jit_finish2(&m->jit, dst, e->nhot, e->flat ? NULL : cold, e->flat ? 0 : e->ncold); /* one wait for both parts */
     b->code = dst;
     for (uint32_t k = 0; k < e->nsite; k++) {
-        m->slot_site[e->site[k].slot] = (e->site[k].cold ? cold : dst) + e->site[k].at;
-        m->slot_stub[e->site[k].slot] = (e->site[k].stub_cold ? cold : dst) + e->site[k].stub;
-        m->slot_cond[e->site[k].slot] = e->site[k].has_cond ? dst + e->site[k].cond_at : NULL;
+        uint32_t slot = e->site[k].slot;
+        m->slot_site[slot] = (e->site[k].cold ? cold : dst) + e->site[k].at;
+        m->slot_stub[slot] = (e->site[k].stub_cold ? cold : dst) + e->site[k].stub;
+        if (e->site[k].has_cond) {
+            m->slot_cond[slot] = dst + e->site[k].cond_at;
+            if (!m->slot_cond_orig[slot]) m->slot_cond_orig[slot] = e->hot[e->site[k].cond_at];
+        } else {
+            m->slot_cond[slot] = NULL;
+        }
     }
     return 0;
 }

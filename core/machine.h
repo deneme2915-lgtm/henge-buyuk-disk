@@ -41,7 +41,8 @@ typedef struct HvMmio {
 } HvMmio;
 
 typedef struct HvBlock {
-    uint32_t jit_gen; /* full flushes when it was made */
+    uint32_t jit_gen; /* full flushes / partition gen when it was made */
+    uint8_t part;     /* ring JIT partition owning this block */
     uint64_t va, pa;
     uint32_t flags;      /* HV_BLOCK_* state the translation depends on */
     uint32_t ninsns;
@@ -65,6 +66,7 @@ typedef struct HvBlock {
 #define HV_MAX_BLOCKS (3 << 20) /* a macOS boot runs well over a million distinct blocks; a full flush retranslates them all */
 #define HV_PROF_RING (1 << 16)
 #define HV_MAX_SLOTS (6 << 20)  /* chainable exits: about two per block */
+#define HV_JIT_PARTS 4
 
 /* Counters for --stats: where the time goes. */
 typedef struct HvStats {
@@ -230,6 +232,7 @@ typedef struct HvMachine {
     int nblocks;
     uint32_t max_blocks, max_slots; /* sized from the JIT region (machine.c) */
     int flush_pending;   /* set by helpers; the dispatcher flushes once the block has left */
+    int flush_full_req;  /* require a full flush on next stop_the_world (e.g. knob change) */
 
     void *gic;
     /* Devices: called between blocks every so often and while the CPU waits.
@@ -259,6 +262,10 @@ typedef struct HvMachine {
     uint32_t **slot_site;    /* the B in each exit's stub that chaining rewrites to jump to the target */
     uint32_t **slot_stub;    /* what that B goes to while it isn't chained */
     uint32_t **slot_cond;    /* a conditional branch in a block's hot part that chaining may send straight to the target too */
+    uint32_t *slot_cond_orig; /* original unchained conditional instruction at *slot_cond */
+    uint32_t jit_parts, active_part, part_blocks, part_slots;
+    uint32_t part_nblocks[HV_JIT_PARTS], part_nslots[HV_JIT_PARTS], part_gen[HV_JIT_PARTS];
+    size_t part_start[HV_JIT_PARTS], part_end[HV_JIT_PARTS];
     /* Exits to another page (see put_branch_exit): the host addend the target
        page's TLB entry must hold for the exit to go straight to the chained
        block (0: a same-page exit), and once chained, the target's physical page
@@ -316,6 +323,7 @@ static inline HvBlock *hv_block_find(HvMachine *m, uint32_t h, uint64_t va, uint
 int hv_machine_init(HvMachine *m, size_t jit_bytes);
 /* The same with JIT memory the host provides (iOS: the region a debugger granted and its writable alias). */
 int hv_machine_init_jit(HvMachine *m, void *rx, void *rw, size_t jit_bytes);
+void hv_jit_setup_parts(HvMachine *m);
 void hv_machine_free(HvMachine *m);
 int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int readonly);
 int hv_machine_add_mmio(HvMachine *m, uint64_t pa, uint64_t size, void *opaque,

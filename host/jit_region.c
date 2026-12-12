@@ -126,12 +126,30 @@ void hv_jit_finish_branch(HvJitRegion *region, uint32_t *word) {
 /* Any thread: an even number of words (blocks stay 8-byte aligned), taken atomically. */
 uint32_t *hv_jit_reserve(HvJitRegion *region, size_t words) {
     words = (words + 1) & ~(size_t)1;
+    size_t cap = region->win_end ? region->win_end : (region->limit && region->limit < region->capacity ? region->limit : region->capacity);
     size_t at = __atomic_fetch_add(&region->used, words, __ATOMIC_RELAXED);
-    size_t cap = region->limit && region->limit < region->capacity ? region->limit : region->capacity;
-    if (at + words > cap) return NULL; /* full: the flush resets used */
+    if (at + words > cap) return NULL; /* full: the flush resets or rotates used */
     return region->base + at;
 }
 
+void hv_jit_set_window(HvJitRegion *region, size_t start, size_t end) {
+    region->win_start = start;
+    region->win_end = end;
+    region->used = start;
+}
+
+void hv_jit_poison_range(HvJitRegion *region, uint32_t *start, size_t words) {
+    if (!start || !words) return;
+#if TARGET_OS_OSX
+    if (!region->rw_diff) pthread_jit_write_protect_np(0);
+#endif
+    uint32_t *rw = (uint32_t *)((uint8_t *)start + region->rw_diff);
+    for (size_t i = 0; i < words; i++) rw[i] = 0;
+    hv_jit_finish(region, start, words);
+}
+
 void hv_jit_reset(HvJitRegion *region) {
+    region->win_start = 0;
+    region->win_end = 0;
     region->used = 0;
 }

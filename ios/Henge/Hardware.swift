@@ -16,6 +16,9 @@ enum Device {
         return (1920, min(max(Int((1920 / shape / 8).rounded()) * 8, 1080), 1440))
     }
 
+    static let wideScreen: (width: Int, height: Int) = (1920, 1080)
+    static let qhdScreen: (width: Int, height: Int) = (2560, 1440)
+
     /// Preserve the iPad's shape while reducing the virtual GPU's pixel work.
     static var performanceScreen: (width: Int, height: Int) {
         let fit = fittingScreen

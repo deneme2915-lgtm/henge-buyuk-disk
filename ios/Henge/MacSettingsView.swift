@@ -80,45 +80,52 @@ struct MacSettingsView: View {
                 .padding(17)
                 .deskCard()
 
-                if Device.fittingScreen.height != 1080 {
-                    DeskHeading("Screen")
-                    VStack(alignment: .leading, spacing: 12) {
-                        Picker("Screen", selection: Binding(get: {
-                            if mac.isRetina { return "retina" }
-                            if mac.screen.width == Device.ecoScreen.width,
-                               mac.screen.height == Device.ecoScreen.height { return "eco" }
-                            if mac.screen.width == Device.performanceScreen.width,
-                               mac.screen.height == Device.performanceScreen.height { return "performance" }
-                            if mac.screen.width == 1920, mac.screen.height == 1080 { return "wide" }
-                            return "fit"
-                        }, set: { choice in
-                            mac.retina = choice == "retina"
-                            switch choice {
-                            case "retina": break
-                            case "eco": (mac.screenWidth, mac.screenHeight) = Device.ecoScreen
-                            case "performance": (mac.screenWidth, mac.screenHeight) = Device.performanceScreen
-                            case "wide": (mac.screenWidth, mac.screenHeight) = (1920, 1080)
-                            default: (mac.screenWidth, mac.screenHeight) = Device.fittingScreen
-                            }
-                            save()
-                        })) {
-                            if Device.isPad {
-                                Text("Eco").tag("eco")
-                                Text("Perf").tag("performance")
-                                Text("Fit").tag("fit")
-                                Text("Retina").tag("retina")
-                            } else {
+                DeskHeading("Screen")
+                VStack(alignment: .leading, spacing: 12) {
+                    Picker("Screen", selection: Binding(get: {
+                        if mac.isRetina { return "retina" }
+                        if mac.screen.width == Device.ecoScreen.width,
+                           mac.screen.height == Device.ecoScreen.height { return "eco" }
+                        if mac.screen.width == Device.performanceScreen.width,
+                           mac.screen.height == Device.performanceScreen.height { return "performance" }
+                        if mac.screen.width == Device.qhdScreen.width,
+                           mac.screen.height == Device.qhdScreen.height { return "qhd" }
+                        if mac.screen.width == Device.wideScreen.width,
+                           mac.screen.height == Device.wideScreen.height { return "wide" }
+                        return "fit"
+                    }, set: { choice in
+                        mac.retina = choice == "retina"
+                        switch choice {
+                        case "retina": break
+                        case "eco": (mac.screenWidth, mac.screenHeight) = Device.ecoScreen
+                        case "performance": (mac.screenWidth, mac.screenHeight) = Device.performanceScreen
+                        case "wide": (mac.screenWidth, mac.screenHeight) = Device.wideScreen
+                        case "qhd": (mac.screenWidth, mac.screenHeight) = Device.qhdScreen
+                        default: (mac.screenWidth, mac.screenHeight) = Device.fittingScreen
+                        }
+                        save()
+                    })) {
+                        if Device.isPad {
+                            Text("Eco").tag("eco")
+                            Text("Perf").tag("performance")
+                            Text("Fit").tag("fit")
+                            Text("Retina").tag("retina")
+                            Text("16:9").tag("wide")
+                            Text("QHD").tag("qhd")
+                        } else {
+                            if Device.fittingScreen.height != 1080 {
                                 Text("Fit this \(Device.name)").tag("fit")
                             }
                             Text("16:9").tag("wide")
+                            Text("16:9 QHD").tag("qhd")
                         }
-                        .pickerStyle(.segmented)
-                        Text("\(mac.screen.width) × \(mac.screen.height). \(Device.isPad ? "Eco renders ~56% fewer pixels than Fit (coolest); Perf renders ~30% fewer. " : "")Changes apply the next time this Mac starts.")
-                            .font(.system(size: 13)).foregroundStyle(Desk.dim)
                     }
-                    .padding(17)
-                    .deskCard()
+                    .pickerStyle(.segmented)
+                    Text("\(mac.screen.width) × \(mac.screen.height)\(mac.screen.width == Device.qhdScreen.width && mac.screen.height == Device.qhdScreen.height ? " (16:9 QHD)" : ""). \(Device.isPad ? "Eco renders ~56% fewer pixels than Fit (coolest); Perf renders ~30% fewer. " : "")Changes apply the next time this Mac starts.")
+                        .font(.system(size: 13)).foregroundStyle(Desk.dim)
                 }
+                .padding(17)
+                .deskCard()
 
                 DeskHeading("Storage")
                 VStack(alignment: .leading, spacing: 11) {
